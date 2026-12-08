@@ -520,6 +520,7 @@ void Ssd1677Driver::initController(EpdBus& bus) {
   _isScreenOn = false;
   _otpDuLoaded = false;
   _pendingRedSync = false;
+  _hasPendingRedBuf = false;
   // Override boards can't use _isScreenOn to detect a cold start (their fast
   // sequence powers down after every page), so arm an explicit one-shot full
   // refresh for the first paint — it clears the boot screen and seeds the baseline.
@@ -687,8 +688,8 @@ void Ssd1677Driver::refresh(EpdBus& bus, RefreshMode mode, bool turnOff, bool as
     }
     uint8_t ctrl2 = seqOverride;
     if (_cfg.warmFastOtp && mode == RefreshMode::Fast && seqOverride == 0xFC) {
-      if (_isScreenOn) {
-        ctrl2 = _otpDuLoaded ? 0x0C : 0x3C;
+      if (_isScreenOn && _otpDuLoaded) {
+        ctrl2 = 0x0C;
       }
       _otpDuLoaded = true;
     } else {
@@ -796,16 +797,13 @@ void Ssd1677Driver::powerOffBetweenFrames(EpdBus& bus) {
 
 void Ssd1677Driver::controllerIdle(EpdBus& bus) { powerOffBetweenFrames(bus); }
 
-void Ssd1677Driver::prepareFastRefresh(EpdBus& bus) {
-  if (!_cfg.warmFastOtp || _isScreenOn || _inGrayscaleMode || _needsInitialFull || _customLutActive) return;
-  powerOn(bus);
-}
-
 void Ssd1677Driver::runMaintenance(EpdBus& bus) { flushPendingRed(bus); }
 
 void Ssd1677Driver::powerOffController(EpdBus& bus, uint16_t settleMs) {
-  flushPendingRed(bus);
-  if (!_isScreenOn) return;
+  if (!_isScreenOn) {
+    flushPendingRed(bus);
+    return;
+  }
   bus.cmd(CMD_BORDER_WAVEFORM);
   bus.data(_cfg.borderWaveformInit);  // X4 Pro: 0x80
   bus.cmd(CMD_DISPLAY_UPDATE_CTRL2);
@@ -817,7 +815,14 @@ void Ssd1677Driver::powerOffController(EpdBus& bus, uint16_t settleMs) {
   bus.waitBusy(" display power-down");
   _isScreenOn = false;
   _otpDuLoaded = false;
-  _pendingRedSync = false;
+  if (_pendingRedBuf != nullptr && _hasPendingRedBuf) {
+    // Standalone 0x03 power-off drops the SSD1677 RED baseline on Sticky;
+    // re-seed RED afterwards so the next 0xFC refresh preserves B->W erasure.
+    _pendingRedSync = true;
+    flushPendingRed(bus);
+  } else {
+    _pendingRedSync = false;
+  }
 }
 
 void Ssd1677Driver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) {
@@ -837,17 +842,36 @@ bool Ssd1677Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* 
 void Ssd1677Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
   bus.waitRefreshComplete("refresh");
   if (_piccoOld && fb) memcpy(_piccoOld, fb, _bufferSize);
+  const bool powerOff = _pendingPowerOff;
+  _pendingPowerOff = false;
+  bool deferredRedAfterPowerOff = false;
   if (_pendingFrameSync && fb) {
     // The facade retains the displayed frame until finish (or supplies its
     // shadow). Never rewrite the differential baseline during the waveform.
     setRamArea(bus, 0, 0, _w, _h);
     writeRam(bus, CMD_WRITE_RAM_BW, fb, _bufferSize);
     writeRam(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
+  } else if (_cfg.warmFastOtp && fb) {
+    if (_pendingRedBuf != nullptr) {
+      memcpy(_pendingRedBuf, fb, _bufferSize);
+      _hasPendingRedBuf = true;
+      if (!powerOff) {
+        _pendingRedSync = true;
+      }
+    } else if (powerOff) {
+      deferredRedAfterPowerOff = true;
+    } else {
+      setRamArea(bus, 0, 0, _w, _h);
+      writeRam(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
+    }
   }
   _pendingFrameSync = false;
-  if (_pendingPowerOff) {
-    _pendingPowerOff = false;
+  if (powerOff) {
     powerOffController(bus);
+    if (deferredRedAfterPowerOff) {
+      setRamArea(bus, 0, 0, _w, _h);
+      writeRam(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
+    }
   }
 }
 
@@ -944,7 +968,7 @@ void Ssd1677Driver::displayImpl(EpdBus& bus, const uint8_t* fb, const uint8_t* p
   } else {
     if (mode != RefreshMode::Fast) {
       writeRam(bus, CMD_WRITE_RAM_BW, fb, _bufferSize);
-      if (_cfg.piccoWaveforms) setRamArea(bus, 0, 0, _w, _h);
+      setRamArea(bus, 0, 0, _w, _h);
       writeRam(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
     } else {
       writeRam(bus, CMD_WRITE_RAM_BW, fb, _bufferSize);
@@ -978,17 +1002,23 @@ void Ssd1677Driver::displayImpl(EpdBus& bus, const uint8_t* fb, const uint8_t* p
   // BW/RED baseline instead of assuming BW survived the refresh unchanged.
   // (Async updates always come with a facade-owned prev, so this never runs
   // while a refresh is still in flight.)
+  const bool powerOff = !async && _pendingPowerOff;
+  if (powerOff) _pendingPowerOff = false;
+  bool deferredRedAfterPowerOff = false;
   if ((prev == nullptr || _cfg.blackPulseClean || grayRecovery) && !async &&
       (!_cfg.piccoWaveforms || grayRecovery)) {
     if (_cfg.warmFastOtp && prev == nullptr && !_cfg.blackPulseClean && !grayRecovery) {
-      if (mode == RefreshMode::Fast) {
-        if (_pendingRedBuf != nullptr && !_pendingPowerOff) {
-          memcpy(_pendingRedBuf, fb, _bufferSize);
-          _pendingRedSync = true;
-        } else {
-          setRamArea(bus, 0, 0, _w, _h);
-          writeRam(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
-        }
+      if (_pendingRedBuf != nullptr) {
+        memcpy(_pendingRedBuf, fb, _bufferSize);
+        _hasPendingRedBuf = true;
+      }
+      if (powerOff) {
+        deferredRedAfterPowerOff = (_pendingRedBuf == nullptr);
+      } else if (mode == RefreshMode::Fast && _pendingRedBuf != nullptr) {
+        _pendingRedSync = true;
+      } else {
+        setRamArea(bus, 0, 0, _w, _h);
+        writeRam(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
       }
     } else {
       setRamArea(bus, 0, 0, _w, _h);
@@ -997,9 +1027,12 @@ void Ssd1677Driver::displayImpl(EpdBus& bus, const uint8_t* fb, const uint8_t* p
     }
   }
   if (!async && _piccoOld) memcpy(_piccoOld, fb, _bufferSize);
-  if (!async && _pendingPowerOff) {
-    _pendingPowerOff = false;
+  if (powerOff) {
     powerOffController(bus);
+    if (deferredRedAfterPowerOff) {
+      setRamArea(bus, 0, 0, _w, _h);
+      writeRam(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
+    }
   }
 }
 
@@ -1034,21 +1067,44 @@ void Ssd1677Driver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t*
   refresh(bus, RefreshMode::Fast, turnOff);
 
   if (prev == nullptr) {
-    setRamArea(bus, x, y, w, h);
-    if (!_cfg.warmFastOtp) {
-      writeWindowRam(bus, CMD_WRITE_RAM_BW, fb, x, y, w, h);
+    if (_pendingRedBuf != nullptr) {
+      if (_hasPendingRedBuf) {
+        const uint16_t windowWidthBytes = w / 8;
+        const uint16_t colByte = x / 8;
+        for (uint16_t row = 0; row < h; ++row) {
+          const uint32_t offset = static_cast<uint32_t>(y + row) * _wb + colByte;
+          memcpy(&_pendingRedBuf[offset], &fb[offset], windowWidthBytes);
+        }
+      } else {
+        memcpy(_pendingRedBuf, fb, _bufferSize);
+        _hasPendingRedBuf = true;
+      }
     }
-    writeWindowRam(bus, CMD_WRITE_RAM_RED, fb, x, y, w, h);
+    if (!_pendingPowerOff || _pendingRedBuf == nullptr) {
+      setRamArea(bus, x, y, w, h);
+      if (!_cfg.warmFastOtp) {
+        writeWindowRam(bus, CMD_WRITE_RAM_BW, fb, x, y, w, h);
+      }
+      writeWindowRam(bus, CMD_WRITE_RAM_RED, fb, x, y, w, h);
+    }
   }
   if (_pendingPowerOff) {
     _pendingPowerOff = false;
     powerOffController(bus);
+    if (prev == nullptr && _cfg.warmFastOtp && _pendingRedBuf == nullptr) {
+      setRamArea(bus, 0, 0, _w, _h);
+      writeRam(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
+    }
   }
 }
 
 void Ssd1677Driver::seedPreviousFrame(EpdBus& bus, const uint8_t* buf) {
   if (!buf) return;
   _pendingRedSync = false;
+  if (_pendingRedBuf != nullptr) {
+    memcpy(_pendingRedBuf, buf, _bufferSize);
+    _hasPendingRedBuf = true;
+  }
   // Write the frame into RED (the differential "old frame" plane) with no refresh —
   // identical to the RED write display() does for `prev`, so the next prev==nullptr
   // fast refresh diffs the new frame against this baseline instead of a stale one.
@@ -1139,6 +1195,8 @@ static int textDose(const unsigned char* lut, unsigned row) {
 
 void Ssd1677Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, const unsigned char* lut,
                                 bool factoryMode) {
+  _pendingRedSync = false;
+  _hasPendingRedBuf = false;
   if (_textAa.active()) {
     if (!_textAa.compose()) { _textAa.invalidate(); _needsInitialFull = true; return; }
     powerOn(bus);
@@ -1317,6 +1375,11 @@ void Ssd1677Driver::cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) {
     return;
   }
   if (_textAa.onPanel()) {
+    if (_pendingRedBuf != nullptr) {
+      memcpy(_pendingRedBuf, _textAa.high(), _bufferSize);
+      _hasPendingRedBuf = true;
+    }
+    _pendingRedSync = false;
     setRamArea(bus, 0, 0, _w, _h);
     writeRam(bus, CMD_WRITE_RAM_RED, _textAa.high(), _bufferSize);
     _inGrayscaleMode = false;
@@ -1329,6 +1392,11 @@ void Ssd1677Driver::cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) {
   }
   _piccoAbsoluteRetained = false;
   if (_piccoOld) memcpy(_piccoOld, bw, _bufferSize);
+  if (_pendingRedBuf != nullptr) {
+    memcpy(_pendingRedBuf, bw, _bufferSize);
+    _hasPendingRedBuf = true;
+  }
+  _pendingRedSync = false;
   setRamArea(bus, 0, 0, _w, _h);
   writeRam(bus, CMD_WRITE_RAM_RED, bw, _bufferSize);
   // The restored BW frame in RED RAM *is* the clean differential baseline for the
@@ -1374,6 +1442,7 @@ void Ssd1677Driver::setCustomLut(EpdBus& bus, bool enabled, const unsigned char*
 void Ssd1677Driver::deepSleep(EpdBus& bus) {
   _textAa.invalidate();
   _pendingRedSync = false;
+  _hasPendingRedBuf = false;
   // Stock parity (_powerOff): park the border at its init value so it is not left
   // driven with the full-refresh waveform through deep sleep, then power down
   // analog/clock. Stock does not touch CTRL1 here.

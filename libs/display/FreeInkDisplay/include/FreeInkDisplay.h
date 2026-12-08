@@ -306,7 +306,6 @@ class FreeInkDisplay {
   void runMaintenance();
   bool hasPendingMaintenance() const;
   void controllerIdle();
-  void prepareFastRefresh();
 
   // debug function
   void grayscaleRevert();

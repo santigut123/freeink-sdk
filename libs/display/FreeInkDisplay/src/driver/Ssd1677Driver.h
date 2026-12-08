@@ -101,7 +101,6 @@ class Ssd1677Driver : public PanelDriver {
   void deepSleep(EpdBus& bus) override;
   void powerOffBetweenFrames(EpdBus& bus) override;
   void controllerIdle(EpdBus& bus) override;
-  void prepareFastRefresh(EpdBus& bus) override;
   void runMaintenance(EpdBus& bus) override;
   bool hasPendingMaintenance() const override { return _pendingRedSync; }
 
@@ -196,6 +195,7 @@ class Ssd1677Driver : public PanelDriver {
   bool _otpDuLoaded = false;
   uint8_t* _pendingRedBuf = nullptr;
   bool _pendingRedSync = false;
+  bool _hasPendingRedBuf = false;
   bool _inGrayscaleMode = false;
   bool _customLutActive = false;
   // Async 0xFC updates cannot issue the separate power-off activation until the
