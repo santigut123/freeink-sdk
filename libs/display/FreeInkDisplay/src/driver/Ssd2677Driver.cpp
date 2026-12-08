@@ -257,6 +257,36 @@ void Ssd2677Driver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev,
   _needsInitialFull = false;
 }
 
+bool Ssd2677Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode,
+                                 bool turnOff) {
+  if (!isSticky() || _needsInitialFull || mode != RefreshMode::Fast || !_old) {
+    display(bus, fb, prev, mode, turnOff);
+    return false;
+  }
+  _textAa.invalidate();
+  if (_grayPending && _lsb) {
+    for (uint32_t i = 0; i < geometry().bufferSize; ++i)
+      _old[i] = (_old[i] & ~_lsb[i]) | (~fb[i] & _lsb[i]);
+  }
+  _grayPending = false;
+  latchOtpWaveform(bus, OTP_FAST_ROOM);
+  sendPacked(bus, _old, fb);
+  powerOn(bus);
+  bus.cmd(CMD_REFRESH);
+  bus.data(0x00);
+  _pendingTurnOff = turnOff;
+  return true;
+}
+
+void Ssd2677Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
+  bus.waitRefreshComplete("refresh");
+  if (_pendingTurnOff) {
+    _pendingTurnOff = false;
+    powerOffBetweenFrames(bus);
+  }
+  if (_old && fb) memcpy(_old, fb, geometry().bufferSize);
+}
+
 void Ssd2677Driver::sendPacked(EpdBus& bus, const uint8_t* hi, const uint8_t* lo, bool exclusive) {
   const PanelGeometry g = geometry();
   static uint8_t chunk[1024];

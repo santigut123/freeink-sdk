@@ -80,6 +80,7 @@ struct Ssd1677Config {
   const unsigned char* textAaLut = nullptr;
   bool piccoStockGrayscale = false;  // YRD/OPM: 105-byte gray tables and OTP reader waveform.
   bool piccoWaveforms = false;  // BOOX panel-specific power sequences.
+  bool warmFastOtp = false;  // Keep rails + factory OTP DU LUT warm between fast refreshes; idle powers off.
 };
 
 // Standard config (Xteink X4 / GDEQ0426T82). Panel mounting (mirror/180°) is NOT
@@ -99,6 +100,10 @@ class Ssd1677Driver : public PanelDriver {
   void begin(EpdBus& bus) override;
   void deepSleep(EpdBus& bus) override;
   void powerOffBetweenFrames(EpdBus& bus) override;
+  void controllerIdle(EpdBus& bus) override;
+  void prepareFastRefresh(EpdBus& bus) override;
+  void runMaintenance(EpdBus& bus) override;
+  bool hasPendingMaintenance() const override { return _pendingRedSync; }
 
   void display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) override;
   // Deferred refresh: displayStart() runs the full update (RAM writes,
@@ -163,6 +168,9 @@ class Ssd1677Driver : public PanelDriver {
   void initController(EpdBus& bus);
   void setRamArea(EpdBus& bus, uint16_t x, uint16_t y, uint16_t w, uint16_t h);
   void writeRam(EpdBus& bus, uint8_t ramCmd, const uint8_t* data, uint32_t size);
+  void writeWindowRam(EpdBus& bus, uint8_t ramCmd, const uint8_t* plane, uint16_t x, uint16_t y, uint16_t w,
+                      uint16_t h);
+  void flushPendingRed(EpdBus& bus);
   // async: fire MASTER_ACTIVATION and return without waiting on BUSY.
   void refresh(EpdBus& bus, RefreshMode mode, bool turnOff, bool async = false, bool grayRecovery = false);
   // Blocking CLOCK_ON|ANALOG_ON activation; no-op when already powered.
@@ -185,6 +193,9 @@ class Ssd1677Driver : public PanelDriver {
   bool _mirrorY = false;
 
   bool _isScreenOn = false;
+  bool _otpDuLoaded = false;
+  uint8_t* _pendingRedBuf = nullptr;
+  bool _pendingRedSync = false;
   bool _inGrayscaleMode = false;
   bool _customLutActive = false;
   // Async 0xFC updates cannot issue the separate power-off activation until the

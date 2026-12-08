@@ -1220,6 +1220,13 @@ void FreeInkDisplay::controllerIdle() {
   _driver->controllerIdle(_bus);
 }
 
+void FreeInkDisplay::prepareFastRefresh() {
+  if (!_driver) return;
+  DisplayPmLock pmLock;
+  syncPendingAsync();
+  _driver->prepareFastRefresh(_bus);
+}
+
 void FreeInkDisplay::requestCompleteWaveformNextRefresh() {
   if (_driver) _driver->requestCompleteWaveformNextRefresh();
 }

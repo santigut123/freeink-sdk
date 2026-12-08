@@ -70,7 +70,11 @@ int main(int argc, char** argv) {
     d.setReaderRefresh(false);
     bus.clear();
     d.display(bus, base.data(), nullptr, RefreshMode::Fast, false);
-    assert(*lastData(bus, 0x22) == Bytes({0xFF}) && "back to the vendor partial sequence");
+    assert(*lastData(bus, 0x22) == Bytes({0xFC}) && d._isScreenOn && "reloads factory OTP DU after text AA");
+    bus.clear();
+    d.display(bus, base.data(), nullptr, RefreshMode::Fast, false);
+    assert(!lastData(bus, 0x32) && *lastData(bus, 0x22) == Bytes({0x0C}) && d._isScreenOn &&
+           "warm fast refresh reuses factory OTP DU");
     std::puts("Sticky SSD1677: one-pass text AA passed");
     return 0;
   }

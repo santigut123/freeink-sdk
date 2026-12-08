@@ -268,6 +268,9 @@ class PanelDriver {
   // and maintenance queues are empty. Panels which keep their analog/clock
   // domains alive across adjacent waveforms can shut them down here.
   virtual void controllerIdle(EpdBus& bus) { (void)bus; }
+  // Reversible pre-warm on finger-down after idle rail shutdown (e.g. powering
+  // up clock/analog before release without disturbing screen pixels).
+  virtual void prepareFastRefresh(EpdBus& bus) { (void)bus; }
   virtual void requestCompleteWaveformNextRefresh() {}
   // Standing-image policy (ED2208): when enabled, RefreshMode::Full always
   // runs the panel's complete OTP waveform (~15 s, DC-balanced, true white,

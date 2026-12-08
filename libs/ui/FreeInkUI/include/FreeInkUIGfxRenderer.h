@@ -348,6 +348,24 @@ class GfxRendererTarget final : public DrawTarget {
     // this contract; convert such assets before wrapping them in a BitmapRef.
     if (bitmap.format != BitmapFormat::BW1 && bitmap.format != BitmapFormat::Mask1) return;
     const bool black = foreground.color != Color::White;
+    const bool invertBits = bitmap.format == BitmapFormat::Mask1;
+    const int effW = (rotation == Rotation::CW90 || rotation == Rotation::CCW90) ? bitmap.height : bitmap.width;
+    const int effH = (rotation == Rotation::CW90 || rotation == Rotation::CCW90) ? bitmap.width : bitmap.height;
+    const bool unscaled = mode == BitmapMode::Center ||
+                          ((mode == BitmapMode::Stretch || mode == BitmapMode::Contain || mode == BitmapMode::Cover) &&
+                           rect.width == effW && rect.height == effH);
+    if (unscaled) {
+      const int x0 = rect.x + (rect.width - effW) / 2;
+      const int y0 = rect.y + (rect.height - effH) / 2;
+      if (x0 >= rect.x && y0 >= rect.y && x0 + effW <= rect.right() && y0 + effH <= rect.bottom()) {
+        const int rot = rotation == Rotation::CW90    ? 1
+                        : rotation == Rotation::R180  ? 2
+                        : rotation == Rotation::CCW90 ? 3
+                                                      : 0;
+        renderer.drawMonoBitmap(bitmap.data, bitmap.width, bitmap.height, x0, y0, invertBits, black, rot);
+        return;
+      }
+    }
     forEachBitmapPixel(
         rect, bitmap, mode, [&](const int16_t px, const int16_t py) { renderer.drawPixel(px, py, black); },
         rotation);
